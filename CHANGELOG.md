@@ -1,5 +1,11 @@
 # ChangeLog - Alibaba Cloud OSS SDK for Go v2
 
+## 版本号：v1.6.2 日期：2026-12-01
+### 变更内容
+- Feature：Add data pipeline v2 api
+- Feature：Add SchemaV2 param for create table api
+- Fix：Encode copier tagging keys and values for multipart copy
+
 ## 版本号：v1.6.1 日期：2026-10-16
 ### 变更内容
 - Feature：Add vector fusion
