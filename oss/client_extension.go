@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net/http"
 	"os"
 )
 
@@ -154,6 +155,11 @@ func (c *Client) getObjectToFileNoRerty(ctx context.Context, request *GetObjectR
 		return nil, false, err
 	}
 	defer file.Close()
+
+	// OSS reports the CRC64 of the entire object even for partial responses.
+	if result.StatusCode == http.StatusPartialContent {
+		hash = nil
+	}
 
 	var writers []io.Writer
 	if hash != nil {

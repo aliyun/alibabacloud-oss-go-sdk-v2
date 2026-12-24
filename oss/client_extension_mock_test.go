@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -193,6 +194,26 @@ func TestMockGetObjectToFileV2_CRC64Check(t *testing.T) {
 	downloaded, err := os.ReadFile(localFile)
 	assert.Nil(t, err)
 	assert.Equal(t, data, downloaded)
+}
+
+func TestMockGetObjectToFilePartialContent(t *testing.T) {
+	data := []byte("0123456789")
+	hash := NewCRC64(0)
+	hash.Write(data)
+	server := setupGetObjectToFileV2MockServer(data, fmt.Sprint(hash.Sum64()), nil, nil)
+	defer server.Close()
+
+	client := newMockClientForV2(server.URL)
+	path := filepath.Join(t.TempDir(), "range")
+	_, err := client.GetObjectToFile(context.Background(), &GetObjectRequest{
+		Bucket: Ptr("bucket"),
+		Key:    Ptr("key"),
+		Range:  Ptr("bytes=3-6"),
+	}, path)
+	assert.NoError(t, err)
+	got, err := os.ReadFile(path)
+	assert.NoError(t, err)
+	assert.Equal(t, data[3:7], got)
 }
 
 func TestMockGetObjectToFileV2_CRC64SkipRange(t *testing.T) {
