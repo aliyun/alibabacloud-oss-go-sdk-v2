@@ -19,6 +19,7 @@ import (
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/crypto"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/signer"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEncryptionClient(t *testing.T) {
@@ -1556,6 +1557,138 @@ func TestCopierMultipartCopySpecialCharacterTagging(t *testing.T) {
 	assert.Equal(t, "c+d", ToString(dstTags.Tags[0].Value))
 	assert.Equal(t, "key with space", ToString(dstTags.Tags[1].Key))
 	assert.Equal(t, "value+with=special", ToString(dstTags.Tags[1].Value))
+}
+
+func TestCopierPinSourceVersionWithMismatchedETag(t *testing.T) {
+	const partSize = 100 * 1024
+	ctx := context.Background()
+	client := getDefaultClient()
+	bucket := Ptr(bucketNamePrefix + randLowStr(6))
+	_, err := client.PutBucket(ctx, &PutBucketRequest{Bucket: bucket})
+	require.NoError(t, err)
+	t.Cleanup(func() { deleteBucket(*bucket, t) })
+	_, err = client.PutBucketVersioning(ctx, &PutBucketVersioningRequest{
+		Bucket:                  bucket,
+		VersioningConfiguration: &VersioningConfiguration{Status: VersionEnabled},
+	})
+	require.NoError(t, err)
+	time.Sleep(2 * time.Second)
+
+	source := Ptr(objectNamePrefix + randLowStr(6))
+	old, err := client.PutObject(ctx, &PutObjectRequest{
+		Bucket: bucket,
+		Key:    source,
+		Body:   strings.NewReader(strings.Repeat("a", 2*partSize)),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, ToString(old.VersionId))
+	require.NotEqual(t, "null", ToString(old.VersionId))
+	latest, err := client.PutObject(ctx, &PutObjectRequest{
+		Bucket: bucket,
+		Key:    source,
+		Body:   strings.NewReader(strings.Repeat("b", 2*partSize)),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, ToString(latest.VersionId))
+	require.NotEqual(t, ToString(old.VersionId), ToString(latest.VersionId))
+	metadata, err := client.HeadObject(ctx, &HeadObjectRequest{Bucket: bucket, Key: source, VersionId: old.VersionId})
+	require.NoError(t, err)
+	require.Equal(t, ToString(old.VersionId), ToString(metadata.VersionId))
+	require.NotEmpty(t, ToString(latest.ETag))
+	require.NotEqual(t, ToString(metadata.ETag), ToString(latest.ETag))
+	metadata.ETag = latest.ETag
+
+	copier := client.NewCopier(func(o *CopierOptions) {
+		o.PartSize = partSize
+		o.MultipartCopyThreshold = partSize
+		o.DisableShallowCopy = true
+		o.ParallelNum = 1
+	}, WithPinSource(true))
+	result, err := copier.Copy(ctx, &CopyObjectRequest{
+		Bucket:    bucket,
+		Key:       Ptr(*source + "-copy"),
+		SourceKey: source,
+	}, func(o *CopierOptions) { o.MetadataProperties = metadata })
+	require.Nil(t, result)
+	var copyErr *CopyError
+	require.ErrorAs(t, err, &copyErr)
+	require.NotEmpty(t, copyErr.UploadId)
+	var opErr *OperationError
+	require.ErrorAs(t, err, &opErr)
+	require.Equal(t, "UploadPartCopy", opErr.Operation())
+	var serviceErr *ServiceError
+	require.ErrorAs(t, err, &serviceErr)
+	require.Equal(t, http.StatusPreconditionFailed, serviceErr.StatusCode)
+	require.Equal(t, "PreconditionFailed", serviceErr.Code)
+}
+
+func TestCopierPinSourceDeletedVersionFailsTagging(t *testing.T) {
+	const partSize = 100 * 1024
+	ctx := context.Background()
+	client := getDefaultClient()
+	bucket := Ptr(bucketNamePrefix + randLowStr(6))
+	_, err := client.PutBucket(ctx, &PutBucketRequest{Bucket: bucket})
+	require.NoError(t, err)
+	t.Cleanup(func() { deleteBucket(*bucket, t) })
+	_, err = client.PutBucketVersioning(ctx, &PutBucketVersioningRequest{
+		Bucket:                  bucket,
+		VersioningConfiguration: &VersioningConfiguration{Status: VersionEnabled},
+	})
+	require.NoError(t, err)
+	time.Sleep(2 * time.Second)
+
+	source := Ptr(objectNamePrefix + randLowStr(6))
+	old, err := client.PutObject(ctx, &PutObjectRequest{
+		Bucket:  bucket,
+		Key:     source,
+		Body:    strings.NewReader(strings.Repeat("a", 2*partSize)),
+		Tagging: Ptr("source=tagged"),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, ToString(old.VersionId))
+	require.NotEqual(t, "null", ToString(old.VersionId))
+	latest, err := client.PutObject(ctx, &PutObjectRequest{
+		Bucket: bucket,
+		Key:    source,
+		Body:   strings.NewReader(strings.Repeat("b", 2*partSize)),
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, ToString(latest.VersionId))
+	require.NotEqual(t, ToString(old.VersionId), ToString(latest.VersionId))
+	metadata, err := client.HeadObject(ctx, &HeadObjectRequest{Bucket: bucket, Key: source, VersionId: old.VersionId})
+	require.NoError(t, err)
+	require.Equal(t, ToString(old.VersionId), ToString(metadata.VersionId))
+	require.EqualValues(t, 1, metadata.TaggingCount)
+	_, err = client.DeleteObject(ctx, &DeleteObjectRequest{Bucket: bucket, Key: source, VersionId: old.VersionId})
+	require.NoError(t, err)
+
+	destination := Ptr(*source + "-copy")
+	copier := client.NewCopier(func(o *CopierOptions) {
+		o.PartSize = partSize
+		o.MultipartCopyThreshold = partSize
+		o.DisableShallowCopy = true
+		o.ParallelNum = 1
+	}, WithPinSource(true))
+	result, err := copier.Copy(ctx, &CopyObjectRequest{
+		Bucket:    bucket,
+		Key:       destination,
+		SourceKey: source,
+	}, func(o *CopierOptions) { o.MetadataProperties = metadata })
+	require.Nil(t, result)
+	var copyErr *CopyError
+	require.ErrorAs(t, err, &copyErr)
+	require.Empty(t, copyErr.UploadId)
+	var opErr *OperationError
+	require.ErrorAs(t, err, &opErr)
+	require.Equal(t, "GetObjectTagging", opErr.Operation())
+	var serviceErr *ServiceError
+	require.ErrorAs(t, err, &serviceErr)
+	require.Equal(t, http.StatusNotFound, serviceErr.StatusCode)
+	require.Equal(t, "NoSuchVersion", serviceErr.Code)
+
+	uploads, err := client.ListMultipartUploads(ctx, &ListMultipartUploadsRequest{Bucket: bucket, Prefix: destination})
+	require.NoError(t, err)
+	require.Empty(t, uploads.Uploads)
 }
 
 func TestIntegrationWriteOnlyFileMultiPart(t *testing.T) {

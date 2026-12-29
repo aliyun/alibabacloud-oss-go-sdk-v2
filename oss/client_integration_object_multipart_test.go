@@ -8,11 +8,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInitiateMultipartUpload(t *testing.T) {
@@ -238,6 +241,93 @@ func TestUploadPartCopy(t *testing.T) {
 	assert.Equal(t, "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.", serr.Message)
 	assert.Equal(t, "0042-00000311", serr.EC)
 	assert.NotEmpty(t, serr.RequestID)
+}
+
+func TestUploadPartCopyIfMatch(t *testing.T) {
+	ctx := context.Background()
+	client := getDefaultClient()
+	bucket := Ptr(bucketNamePrefix + randLowStr(6))
+	_, err := client.PutBucket(ctx, &PutBucketRequest{Bucket: bucket})
+	require.NoError(t, err)
+	t.Cleanup(func() { deleteBucket(*bucket, t) })
+
+	source := Ptr(objectNamePrefix + randLowStr(6) + "-src")
+	body := strings.Repeat("multipart copy IfMatch\n", 8192)
+	_, err = client.PutObject(ctx, &PutObjectRequest{Bucket: bucket, Key: source, Body: strings.NewReader(body)})
+	require.NoError(t, err)
+	head, err := client.HeadObject(ctx, &HeadObjectRequest{Bucket: bucket, Key: source})
+	require.NoError(t, err)
+	require.EqualValues(t, len(body), head.ContentLength)
+	quotedETag := ToString(head.ETag)
+	bareETag := strings.Trim(quotedETag, `"`)
+	require.NotEmpty(t, bareETag)
+	require.Equal(t, `"`+bareETag+`"`, quotedETag)
+
+	t.Run("invalid input", func(t *testing.T) {
+		_, err := client.UploadPartCopy(ctx, nil)
+		require.ErrorContains(t, err, "missing required field")
+	})
+
+	badClient := getClientWithCredentialsProvider(region_, endpoint_, credentials.NewStaticCredentialsProvider("ak", "sk"))
+	missingSource := Ptr(objectNamePrefix + randLowStr(6) + "-missing")
+	wrongETag := strings.Repeat("0", 32)
+	require.NotEqual(t, bareETag, wrongETag)
+	for _, tc := range []struct {
+		name   string
+		client *Client
+		source *string
+		etag   string
+		status int
+		code   string
+	}{
+		{"quoted ETag", client, source, quotedETag, http.StatusOK, ""},
+		{"bare ETag", client, source, bareETag, http.StatusOK, ""},
+		{"wrong quoted ETag", client, source, `"` + wrongETag + `"`, http.StatusPreconditionFailed, "PreconditionFailed"},
+		{"wrong bare ETag", client, source, wrongETag, http.StatusPreconditionFailed, "PreconditionFailed"},
+		{"missing source", client, missingSource, quotedETag, http.StatusNotFound, "NoSuchKey"},
+		{"invalid credentials", badClient, source, quotedETag, http.StatusForbidden, "InvalidAccessKeyId"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := Ptr(objectNamePrefix + randLowStr(6) + "-dest")
+			init, err := client.InitiateMultipartUpload(ctx, &InitiateMultipartUploadRequest{Bucket: bucket, Key: dest})
+			require.NoError(t, err)
+			part, err := tc.client.UploadPartCopy(ctx, &UploadPartCopyRequest{
+				Bucket:     bucket,
+				Key:        dest,
+				PartNumber: 1,
+				UploadId:   init.UploadId,
+				SourceKey:  tc.source,
+				IfMatch:    Ptr(tc.etag),
+			})
+			if tc.code != "" {
+				var serviceErr *ServiceError
+				require.ErrorAs(t, err, &serviceErr)
+				require.Equal(t, tc.status, serviceErr.StatusCode)
+				require.Equal(t, tc.code, serviceErr.Code)
+				t.Logf("UploadPartCopy returned HTTP %d %s", serviceErr.StatusCode, serviceErr.Code)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.status, part.StatusCode)
+			complete, err := client.CompleteMultipartUpload(ctx, &CompleteMultipartUploadRequest{
+				Bucket:   bucket,
+				Key:      dest,
+				UploadId: init.UploadId,
+				CompleteMultipartUpload: &CompleteMultipartUpload{
+					Parts: []UploadPart{{PartNumber: 1, ETag: part.ETag}},
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, *dest, ToString(complete.Key))
+			got, err := client.GetObject(ctx, &GetObjectRequest{Bucket: bucket, Key: dest})
+			require.NoError(t, err)
+			defer got.Body.Close()
+			data, err := io.ReadAll(got.Body)
+			require.NoError(t, err)
+			require.Equal(t, body, string(data))
+			t.Logf("UploadPartCopy returned HTTP %d; downloaded %d matching bytes after completion", part.StatusCode, len(data))
+		})
+	}
 }
 
 func TestCompleteMultipartUpload(t *testing.T) {

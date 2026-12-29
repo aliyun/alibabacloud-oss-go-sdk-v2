@@ -43,6 +43,11 @@ type CopierOptions struct {
 	MetadataProperties *HeadObjectResult
 
 	TagProperties *GetObjectTaggingResult
+
+	// PinSource defaults to false; for multipart copies, it fills unset IfMatch
+	// and SourceVersionId from source metadata, and the caller must have
+	// permission to read the pinned version.
+	PinSource bool
 }
 
 func WithCopierPartSize(value int64) func(*CopierOptions) {
@@ -66,6 +71,13 @@ func WithCopierNoCheckSSE(value bool) func(*CopierOptions) {
 func WithCopierNoCheckCrossBucket(value bool) func(*CopierOptions) {
 	return func(o *CopierOptions) {
 		o.NoCheckCrossBucket = value
+	}
+}
+
+// WithPinSource configures source pinning for multipart copies.
+func WithPinSource(value bool) func(*CopierOptions) {
+	return func(o *CopierOptions) {
+		o.PinSource = value
 	}
 }
 
@@ -356,6 +368,16 @@ type copyChunk struct {
 	sourceRange string
 }
 
+func (d *copierDelegate) orPinnedValue(first, pinValue *string) *string {
+	if first != nil {
+		return first
+	}
+	if !d.options.PinSource {
+		return nil
+	}
+	return pinValue
+}
+
 func (d *copierDelegate) multiCopy() (*CopyResult, error) {
 	var (
 		wg       sync.WaitGroup
@@ -415,15 +437,20 @@ func (d *copierDelegate) multiCopy() (*CopyResult, error) {
 				upResult, err := d.base.client.UploadPartCopy(
 					d.context,
 					&UploadPartCopyRequest{
-						Bucket:          d.request.Bucket,
-						Key:             d.request.Key,
-						SourceBucket:    d.request.SourceBucket,
-						SourceKey:       d.request.SourceKey,
-						SourceVersionId: d.request.SourceVersionId,
-						UploadId:        initResult.UploadId,
-						PartNumber:      data.partNum,
-						Range:           Ptr(data.sourceRange),
-						RequestPayer:    d.request.RequestPayer,
+						Bucket:            d.request.Bucket,
+						Key:               d.request.Key,
+						SourceBucket:      d.request.SourceBucket,
+						SourceKey:         d.request.SourceKey,
+						SourceVersionId:   d.orPinnedValue(d.request.SourceVersionId, d.metaProp.VersionId),
+						UploadId:          initResult.UploadId,
+						PartNumber:        data.partNum,
+						Range:             Ptr(data.sourceRange),
+						IfMatch:           d.orPinnedValue(d.request.IfMatch, d.metaProp.ETag),
+						IfNoneMatch:       d.request.IfNoneMatch,
+						IfModifiedSince:   d.request.IfModifiedSince,
+						IfUnmodifiedSince: d.request.IfUnmodifiedSince,
+						TrafficLimit:      d.request.TrafficLimit,
+						RequestPayer:      d.request.RequestPayer,
 					}, mpcClientOptions...)
 				//fmt.Printf("UploadPart result: %#v, %#v\n", upResult, err)
 				if err == nil {
@@ -581,7 +608,7 @@ func (d *copierDelegate) overwirteTagProp(imRequest *InitiateMultipartUploadRequ
 				request.Bucket = d.request.SourceBucket
 			}
 			request.Key = d.request.SourceKey
-			request.VersionId = d.request.SourceVersionId
+			request.VersionId = d.orPinnedValue(d.request.SourceVersionId, d.metaProp.VersionId)
 			result, err := d.base.client.GetObjectTagging(d.context, request, d.options.ClientOptions...)
 			if err != nil {
 				return err
